@@ -1,0 +1,11 @@
+# Particular files
+Notes/initial_demands.md
+
+# OS
+.DS_Store
+
+# IDE
+.vscode
+.claude
+.obsidian
+CLAUDE.md
