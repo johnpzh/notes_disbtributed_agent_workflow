@@ -1,11 +1,4 @@
-# Candidate Workflows — Filled
-
-Workflows evaluated against `Results/template_candidate_workflows.md`. Selection criteria are in `Notes/initial_demands.md`. Today: 2026-04-27.
-
-Quick verdicts:
-- **GenoMAS** — *strong* under the updated criterion 3. Dominant cost is high-volume LLM agent calls (pattern b): hundreds of millions of tokens and $307 API spend across the 1,384-task GenoTEX benchmark; no trained-model batched inference (pattern a). Distinct dynamic DAG with retraction/backtracking.
-- **SRAgent / scBaseCount** — *strong*. Heavy SRA-IO + STARsolo compute + batched STATE foundation-model inference on 500M+ cells + agentic curation. Hits every criterion.
-- **SciLink** — *strong*. Batched CV inference on microscopy + DFT theory-in-the-loop + RAG-based novelty gating. Distinct conditional-fan-out HPC pattern.
+# Candidate Workflows
 
 ---
 
