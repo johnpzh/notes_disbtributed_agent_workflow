@@ -1,0 +1,347 @@
+# Candidate Workflows v2 — Search Results (May 11, 2026)
+
+## Context
+
+After the PI's `Notes/review_comments_1.md` clarified that FlowAgent and HyperFlow are workflow management systems rather than scientific workflows, this v2 file collects **new candidates** found by a parallel five-domain search (biology, chemistry/materials, physics/astronomy, climate/earth/engineering, cross-domain). Strict criteria applied to every entry:
+
+1. **Is itself a scientific workflow** — has domain-specific scientific content.
+2. **Contains LLM agents** — multi-agent or single-agent LLM-driven decision-making.
+3. **Easy to orchestrate** — pipeline stages exposed as separate scripts/programs (not buried in one `main.py`).
+4. **Easy to scale** — knobs to tune parallelism, nodes, tasks, input size.
+5. **Public code available** — clonable repo we can audit.
+
+22 candidates were inspected across the five domain agents. Of these, **4 land in Tier A** (recommended for deep audit + PoC), **11 land in Tier B** (strong runners-up), **5 in Tier C** (partial fits worth knowing about), and **6 are dropped** (no public code, or repo is a stub).
+
+The 13 candidates from `candidate_workflows_claude.md` (GenoMAS, SciLink, DP-GEN, AI Scientist v2, A-Lab, PiFlow, ChemCrow, etc.) are NOT re-surveyed here — see that file. SRAgent remains skipped per PI directive.
+
+---
+
+# Tier A — Recommended for deep audit (top 4)
+
+These four pass all five criteria with explicit code-path evidence for orchestration and scaling. They span four distinct scientific domains and four distinct DAG shapes, satisfying the "diversity of dynamic-DAG patterns" criterion from `Notes/initial_demands.md`.
+
+## ChemReasoner
+
+### Material
+- Paper: [arXiv 2402.10980](https://arxiv.org/abs/2402.10980) (ICML 2024); earlier [arXiv 2310.14420](https://arxiv.org/abs/2310.14420) (EMNLP 2023 Findings). Authors: Sprueill, Edwards, Agarwal, Olarte, Sanyal, Ji, Choudhury (**PNNL + UIUC**).
+- Code: [github.com/pnnl/chemreasoner](https://github.com/pnnl/chemreasoner) — 65 stars, last push 2026-03-25, Python.
+- **PNNL-internal repo** — strongest political/practical path onto Deception.
+
+### Overview
+LLM-driven heuristic tree/beam search over a hypothesis space of heterogeneous catalysts (adsorbates × slab compositions), scored by a hybrid reward function combining an OCP GemNet GNN relaxation, optional DFT trajectories, and an LLM-judge. Validated for catalyst discovery (adsorption energies, reaction barriers).
+
+### Selection fit
+**Strong candidate across all five PI criteria.** Pipeline is genuinely scientific (catalyst discovery), driven by LLM agent search (`search/policy/{coherent_policy,reasoner_policy}.py`), and shipped with clean stage separation, explicit scaling knobs, mixed bottleneck profile (LLM API + batched GNN inference + DFT trajectories + Redis-backed caching), and a PNNL provenance.
+
+### Agents
+LLM-driven policy + reward functions. `search/policy/` proposes catalyst candidates (coherent / reasoner variants); `search/reward/{simulation_reward,llm_reward,atomistic_reward}` scores them. Not multi-agent in the AutoGen sense but a structured LLM-in-the-loop search.
+
+### Data-intensive tasks
+GNN relaxation outputs and DFT trajectories produce per-candidate atomistic data; Redis caches LLM call results.
+
+### Inference-intensive tasks
+- **Pattern (a)** — OCP GemNet GNN relaxations are batched (`--gnn-batch-size 40 --gnn-device cuda`); hundreds to thousands of batched forward passes per search trajectory.
+- **Pattern (b)** — LLM proposal + LLM-reward calls every node; `--num-keep`/`--num-generate`/`--depth` directly multiply call count.
+
+### Compute-intensive tasks
+DFT trajectories on demand for selected candidates; GNN relaxation is GPU-heavy.
+
+### DAG pattern
+Beam search tree — width `--num-keep` × generation `--num-generate` × depth `--depth`. Dynamic: search expands only along promising branches.
+
+### Orchestration readiness
+Excellent. Pipeline split across distinct scripts:
+- `src/scripts/gnn_service.py` — Flask GNN server (decouple inference from search).
+- `src/scripts/run_icml_queries.py` — search driver.
+- `src/scripts/put_adsorption_into_db.py` — DB stage.
+- `src/launch_scripts/run_icml.sh` — top-level orchestrator.
+- ~94 Python files with `search/policy`, `search/reward`, `search/methods`, `search/state` modularly split.
+
+### Scaling knobs
+All in `src/launch_scripts/run_icml.sh`: `--depth 5 --num-keep 6 --num-generate 8 --num-slab-samples 16 --num-adslab-samples 16 --gnn-batch-size 40 --gnn-device cuda --start-query/--end-query`. Beam-width × samples × queries × GNN-batch is fully tunable. `test_parallel_llm.py` + Redis cache support concurrent invocation.
+
+### HPC/cloud feasibility
+Decoupled GNN service (`gnn_service.py`) + LLM client makes the natural placement obvious: GNN service on Deception GPU node, LLM calls to cloud or local Ollama, DFT trajectories on Deception CPU/GPU pool. Redis bridges the layers.
+
+### Candidate-set role
+Adds a **PNNL-anchored catalyst-discovery agentic search** with explicit scaling knobs and a mixed IO+inference+compute profile. Distinct DAG = tree-search-with-batched-inference, complementary to GenoMAS (retraction) and SciLink (novelty-gated fan-out).
+
+### Improvement opportunities
+GNN service is single-instance; sharding it across Deception GPUs is a natural PoC contribution. Redis cache is local; turning it into a persistent multi-run store is another opportunity.
+
+---
+
+## BioMaster
+
+### Material
+- Paper: [bioRxiv 2025.01.23.634608](https://www.biorxiv.org/content/10.1101/2025.01.23.634608v1), 2025. Su et al. (ai4nucleome group).
+- Code: [github.com/ai4nucleome/BioMaster](https://github.com/ai4nucleome/BioMaster) — 92 stars, last push 2025-10-23.
+
+### Overview
+Multi-agent bioinformatics pipeline generator: Plan / Task / Debug / Check agents emit a JSON plan plus a sequence of executable bash scripts that run domain tools (BWA, samtools, GATK, STAR, Salmon, MACS2, …) for end-to-end analyses across RNA-seq, ChIP-seq, scRNA-seq, spatial transcriptomics, Hi-C, nanopore, and microRNA pipelines.
+
+### Selection fit
+**Strong candidate** and the cleanest orchestration substrate I found. The Plan agent emits `PLAN.json` with explicit per-stage inputs/outputs; the system then writes one `.sh` per pipeline step (`output/001_PLAN.json`, `output/001_Step_2.sh`, `output/001_Step_3.sh`, …). The Check agent invokes each via `subprocess.run(["bash", path])`. Intercepting that `subprocess.run` and routing through `sbatch` (or a cloud job) is trivial.
+
+### Agents
+Four role-based LangChain agents in `agents/`:
+- `Biomaster.py` — orchestrator (Plan agent).
+- `CheckAgent.py` — quality / output validation.
+- `ToolAgent.py` — domain tool selector.
+- `Knowledge.py` — RAG over docs in `RAGadd/`.
+
+### Data-intensive tasks
+RNA-seq / ChIP-seq / scRNA-seq input FASTQs (10s of GB per sample). Hi-C and spatial-T scale larger. Output BAMs, count matrices, peak files — typical bioinformatics IO.
+
+### Inference-intensive tasks
+- **Pattern (a)** — none inside BioMaster; the agents orchestrate classical tools, not batched ML inference.
+- **Pattern (b)** — Plan + Task + Debug + Check loop produces per-pipeline LLM-call counts in the tens to low hundreds; not the dominant cost.
+
+### Compute-intensive tasks
+Delegated to the user-supplied bioinformatics tools (STAR/BWA/MACS2/Salmon), which are CPU-heavy and naturally parallel.
+
+### DAG pattern
+Linear-with-debug-loop: Plan → sequence of Steps → Check → Debug retry on failure. Per-pipeline DAG is determined by the LLM-emitted `PLAN.json`; iteration depth depends on tool error patterns.
+
+### Orchestration readiness
+**Best-in-class for the PI's criterion.** Each pipeline step is a standalone `.sh` file with declared inputs/outputs in `PLAN.json`. 35 reusable shell scripts in `scripts/`. Two end-to-end examples shipped (`examples/single-cell/`, `examples/WGS WES/`). The system literally emits the artifact the PI wants (modular per-step scripts) at runtime.
+
+### Scaling knobs
+- YAML `config.yaml` controls input goal and `datalist`.
+- Tool-level scaling exposed inside each emitted `.sh` (`samtools` threads, `bwa -t`, etc.).
+- Input-size knob = number of samples in `datalist`.
+- No built-in SLURM submitter, but the `subprocess.run(["bash", X])` interception point is the natural place to add one.
+
+### HPC/cloud feasibility
+Direct path: replace `subprocess.run(["bash", X])` with `subprocess.run(["sbatch", X])`. Per-step dependencies are declared in `PLAN.json` so SLURM job dependencies (`--dependency=afterok:JOBID`) can be wired automatically.
+
+### Candidate-set role
+Adds an **LLM-emitted-bash-script bioinformatics pipeline** — closest agentic analog to the PI's prior 1000 Genomes work. Distinct DAG = LLM-composed linear-with-retry, complementary to GenoMAS's in-process retraction.
+
+### Improvement opportunities
+- Wrap `subprocess.run(["bash", X])` with a SLURM-aware dispatcher.
+- Use the explicit input/output declarations in `PLAN.json` to drive a dynamic-DAG scheduler.
+- Add tool-parallelism across independent steps (current execution is sequential).
+
+---
+
+## Foam-Agent
+
+### Material
+- Paper: [arXiv 2509.18178](https://arxiv.org/abs/2509.18178), 2025 (Foam-Agent 2.0). NeurIPS 2025 ML4PS Workshop. Pandey, Bhola et al. (RPI CSML).
+- Code: [github.com/csml-rpi/Foam-Agent](https://github.com/csml-rpi/Foam-Agent) — 221 stars, last push 2026-04-09, v2.1.0.
+
+### Overview
+End-to-end CFD pipeline driven by a LangGraph multi-agent: natural-language CFD problem → auto-meshing → OpenFOAM case setup → simulation → error-correction loop → visualization. Up to 25 reviewer iterations per case. Built-in benchmark (FoamBench) with 110 reference tasks.
+
+### Selection fit
+**Strong candidate** — the *only* candidate I found with a built-in SLURM submission agent and an MPI-parallel scientific workload. Gives an immediate hybrid-cloud-vs-HPC scheduling story.
+
+### Agents
+Multi-agent LangGraph StateGraph with explicit nodes in `src/nodes/`:
+- Planner, Meshing, InputWriter (with RAG over a FAISS index of OpenFOAM tutorials), **HPC-Runner**, Local-Runner, Reviewer, Visualization.
+- LLM-based routing in `router_func.py` decides transitions.
+- Supports OpenAI / Anthropic / Bedrock / Ollama backends.
+
+### Data-intensive tasks
+OpenFOAM case directories (mesh files, fields, dictionaries) — moderate IO per case but multiplied across FoamBench's 110 tasks.
+
+### Inference-intensive tasks
+- **Pattern (a)** — none inside Foam-Agent itself.
+- **Pattern (b)** — Up to 25-iteration reviewer loop × N tasks × M LLM models in the benchmark; the planner + reviewer + RAG-retrieval are LLM-heavy.
+
+### Compute-intensive tasks
+OpenFOAM solvers (MPI-parallel; simpleFoam, pisoFoam, interFoam, etc.) — classical HPC CFD workload, runs minutes to hours per case.
+
+### DAG pattern
+Iterative refinement with error-driven retry. Planner → Meshing → InputWriter → Runner → Reviewer; if Reviewer rejects, loop back to InputWriter (up to 25× per case). Dynamic: iteration count depends on case complexity and tool errors.
+
+### Orchestration readiness
+Excellent. Clean LangGraph nodes in `src/nodes/*.py`, services layer in `src/services/*.py`. CLI entry `foambench_main.py`, plus MCP server (`src/mcp/fastmcp_server.py`) and Docker.
+
+### Scaling knobs
+**Built-in HPC support** (unique among scientific-workflow candidates):
+- `src/services/run_hpc.py` — `create_slurm_script` with `nodes` / `ntasks_per_node` / `partition` / `account` knobs.
+- `src/nodes/hpc_runner_node.py` — submits SLURM jobs, polls `squeue`, retrieves results.
+- Up to 25 error-correction iterations (Reviewer knob).
+- FoamBench has 110 tasks → embarrassingly parallel benchmark workload.
+- OpenFOAM itself is MPI-parallel inside each case.
+
+### HPC/cloud feasibility
+Already targets SLURM-style HPC explicitly (`run_hpc.py`). Cloud LLM calls + Deception SLURM CFD jobs is the canonical hybrid pattern. The MCP server hooks make multi-cluster deployment plausible.
+
+### Candidate-set role
+Adds a **CFD agentic workflow with native SLURM submission** — distinct domain (no prior coverage), distinct DAG (review-retry loop on MPI compute), and the strongest out-of-the-box hybrid HPC/cloud story of any candidate.
+
+### Improvement opportunities
+- The 25-iter reviewer loop is a natural locality target (cache solver outputs across iterations).
+- Cross-case parallelism (FoamBench 110 tasks) maps cleanly to SLURM array jobs.
+- The HPC-Runner node could itself become tunable across multiple clusters.
+
+---
+
+## SimAgents
+
+### Material
+- Paper: [arXiv 2507.08958](https://arxiv.org/abs/2507.08958), July 2025. Zhang et al.
+- Code: [github.com/xwzhang98/SimAgents](https://github.com/xwzhang98/SimAgents) — last commit 2025-07-09.
+
+### Overview
+Multi-agent system that extracts cosmological-simulation parameters from papers via RAG, validates against MP-Gadget software constraints, generates executable configs + visualization code, and submits MP-Gadget runs to SLURM.
+
+### Selection fit
+**Strong candidate** — best fit on the "easy to scale" criterion since SLURM submission is first-class (`utils/slurm_utils.py:submit_slurm_job`). Mixed bottleneck profile (paper RAG IO + MP-Gadget MPI compute + LLM agent planning) closely matches what the PI wants to study.
+
+### Agents
+- `PhysicsAgent` — RAG over paper PDFs to extract simulation parameters.
+- `SoftwareAgent` — validates parameters against MP-Gadget documentation / hard constraints.
+- `ParameterRetriever` — queries the simulation parameter database.
+- `VisualizationAgent` — produces analysis scripts.
+- `DensityFieldAgent` — analyzes density fields from MP-Gadget output.
+- `CodeExecutor` — runs LLM-generated analysis code.
+
+### Data-intensive tasks
+MP-Gadget cosmological simulation outputs (snapshot files, halo catalogs) are TB-scale for production runs; paper-RAG IO is light.
+
+### Inference-intensive tasks
+- **Pattern (a)** — none inside SimAgents; analysis is post-processing.
+- **Pattern (b)** — RAG + multi-agent planning produces tens to hundreds of LLM calls per simulation campaign.
+
+### Compute-intensive tasks
+MP-Gadget itself (MPI-parallel N-body cosmological simulator) is the dominant compute, hours-to-days per box.
+
+### DAG pattern
+Linear with conditional fan-out:
+Paper → ParameterExtraction (PhysicsAgent + SoftwareAgent) → Visualization/DensityField workflows → SLURM submission → post-analysis.
+
+### Orchestration readiness
+Strong. Workflows in `workflows/{parameter_extraction,visualization_workflow,density_field_workflow,complete_visualization_workflow}.py` — discrete stages with clear boundaries. Each workflow can be invoked independently.
+
+### Scaling knobs
+- **Native SLURM submission** (`utils/slurm_utils.py:submit_slurm_job`) — direct entry into HPC scheduling.
+- MP-Gadget itself MPI-parallel; box size + particle count are direct input-size knobs.
+- Paper-extraction batchable across multiple papers.
+
+### HPC/cloud feasibility
+Already SLURM-aware. Cloud LLM + Deception MP-Gadget is the natural hybrid placement. Paper RAG can use a local vector store (no internet round-trip required).
+
+### Candidate-set role
+Adds a **cosmological-simulation agentic workflow with native SLURM hooks** — Montage-adjacent (different scientific question, similar HPC profile), and the only candidate to surface with `submit_slurm_job` already exposed as a utility.
+
+### Improvement opportunities
+- Caching: paper-extraction results across simulations could amortize RAG cost.
+- Parameter sensitivity sweeps map cleanly to SLURM array jobs (one job per parameter combination).
+- The CodeExecutor stage could be sandboxed for safer multi-tenant deployment.
+
+---
+
+# Tier B — Strong runners-up
+
+These satisfy 4 of 5 criteria or have one specific gap. Listed alphabetically; one-paragraph each.
+
+## Agentomics-ML
+[github.com/BioGeMT/agentomics-ml](https://github.com/BioGeMT/agentomics-ml) — ISMB 2026, [arXiv 2506.05542](https://arxiv.org/abs/2506.05542). Autonomous agent that develops supervised biomedical ML models for genomic/transcriptomic CSV datasets. **Fully CLI-orchestrated**: `run.sh` wraps `scripts/{orchestrator,train,inference,build}.sh`; Docker/Conda + GPU-aware (`--gpus all`). Knobs: `--model`, `--dataset`, `--iterations`, `--timeout`, `--spend-limit`, `--cpu-only`. The `orchestrator.sh` already enumerates (REPETITIONS × DATASETS × MODELS) — drop-in for `sbatch --array`. **Gap**: parallelism is across runs, not within one agent trajectory (the LLM loop is serial inside a run).
+
+## AutoLabs (PNNL)
+[github.com/pnnl/AutoLabs](https://github.com/pnnl/AutoLabs) — [arXiv 2509.25651](https://arxiv.org/abs/2509.25651), 2025. **PNNL-internal**, last push 2026-03-31. Cognitive multi-agent system for autonomous chemical synthesis: LangGraph `StateGraph` with supervisor + Understand_And_Refine, Determine_Chemicals_And_Formats, Determine_Reactions, Calculate_Chemical_Amounts, Vial_Organization, Processing_Steps, Final_Steps, Self_Checks nodes. Emits LSR (Lab Step Representation) XML files for robotic platforms. F1>0.89 on multi-step synthesis. **Gap**: tied to robotic hardware for closed-loop validation; software side is HPC-friendly but the lab side can't move.
+
+## AtomAgents
+[github.com/lamm-mit/AtomAgents](https://github.com/lamm-mit/AtomAgents) — PNAS 122(4):e2414074122 (2025), MIT Buehler lab. Multi-agent AutoGen system for alloy design via LAMMPS (lattice constants, elastic constants, surface energies, screw-dislocation Peierls barriers via NEB). Real multi-agent: AutoGen `GroupChat` with `scientist`, `engineer_core`, `admin_core`, `coder_user`, planning sub-group, RAG sub-group. **Gap**: core is one monolithic `AtomAgents.py` (3015 lines) with notebook drivers — agent-tools (each LAMMPS call) are modular but the orchestration is concentrated in one file. Per-tool calls already use `subprocess` to LAMMPS; refactor to extract sub-routines is medium-cost.
+
+## CMBAgent / Denario
+[github.com/CMBAgents/cmbagent](https://github.com/CMBAgents/cmbagent) ([arXiv 2507.07257](https://arxiv.org/abs/2507.07257)) + [github.com/AstroPilot-AI/Denario](https://github.com/AstroPilot-AI/Denario) ([arXiv 2510.26887](https://arxiv.org/abs/2510.26887)). ~30-LLM-agent "Planning & Control" system for end-to-end cosmology analyses (supernova H0, CMB, gravitational-wave GW231123). Built on AG2 + LangGraph. Won NeurIPS 2025 Fair Universe. Modular agent folder layout (`cmbagent/agents/{admin,coding,control,hypothesis,planning,research,specialized}`) and workflow folder (`cmbagent/workflows/`). **Gap**: 30-agent footprint is large; orchestration story is more about agent-coordination than per-stage SLURM scheduling.
+
+## ClimSight
+[github.com/CliDyn/climsight](https://github.com/CliDyn/climsight) — [Nature *npj Climate Action* 2025](https://www.nature.com/articles/s44168-025-00300-y). Localized climate-impact analysis: LangGraph sub-graph filters/plans, downloads ERA5/DestinE/CMIP6 in parallel via `ThreadPoolExecutor`, runs sandboxed Python analysis, generates report. RAG over IPCC reports. **Direct PyFLEXTRKR-analog**: climate post-processing with mixed IO+LLM bottleneck. **Gap**: no native SLURM submission (Docker only); ~12 GB DestinE dataset is the input-size knob.
+
+## DynaMate (Schwaller, EPFL — protein-ligand MD)
+[github.com/schwallergroup/DynaMate](https://github.com/schwallergroup/DynaMate) — [arXiv 2512.10034](https://arxiv.org/abs/2512.10034). Two-stage agent (PrepAgent → MDAgent) for autonomous protein-ligand MD via GROMACS/AMBER. **Pipeline stages are literal shell scripts** in `src/scripts/`: `run_tleap.sh`, `solvate_Gromacs_ff14sb.sh`, `equil_Gromacs.sh`, `prod_Gromacs.sh`, `analysis_Gromacs.sh` + `.mdp` configs. GROMACS native MPI/GPU parallelism; binding-affinity (MM/PB(GB)SA) post-processing. DeepDriveMD-analog with cleaner orchestration. Very active (commits as recent as 2026-05-11).
+
+## DynaMate (Mendible — LAMMPS materials MD)
+[github.com/omendibleba/DynaMate](https://github.com/omendibleba/DynaMate) — *RSC Mol Syst Des Eng* D5ME00062A (2025). **Different project, same name.** 5 specialized agents in `agent_1/` … `agent_5/` directories each with `A{i}_tool_*.py` modules; LAMMPS-driven materials MD. Cleanest explicit modularity in the survey (one directory per agent). **Gap**: smaller community than the Schwaller variant.
+
+## Earth-Agent
+[github.com/opendatalab/Earth-Agent](https://github.com/opendatalab/Earth-Agent) — [arXiv 2509.23141](https://arxiv.org/abs/2509.23141), ICLR 2026. Single ReAct agent dispatching across 104 EO tools for satellite-imagery analysis (RGB + spectral). Earth-Bench has 248 tasks × 13,729 images — embarrassingly parallel. Distinct DAG = fan-out tool-calls over many images. **Gap**: single-agent ReAct, not multi-agent; tool-call overhead dominates for small queries.
+
+## LLM4HEP
+[huggingface.co/HWresearch/LLM4HEP](https://huggingface.co/HWresearch/LLM4HEP) — [arXiv 2512.07785](https://arxiv.org/abs/2512.07785), NeurIPS ML4PS 2025. Supervisor-coder LLM agent + **Snakemake** for the Higgs diphoton cross-section measurement on ATLAS Open Data: 5-stage pipeline (ROOT inspection → ntuple conversion → preprocessing → S/B separation with TabPFN → categorization). Benchmarked across Gemini 2.5 / GPT-5 / Claude / Qwen-3 / gpt-oss-120b. **The Snakemake foundation natively supports SLURM**; 5 separate stages with file-based provenance. **Gap**: code is on Hugging Face, not GitHub — quirkier hosting for the engine code.
+
+## SciToolAgent
+[github.com/HICAI-ZJU/SciToolAgent](https://github.com/HICAI-ZJU/SciToolAgent) — [*Nature Computational Science* 2025](https://www.nature.com/articles/s43588-025-00849-y), [arXiv 2507.20280](https://arxiv.org/abs/2507.20280). Cross-domain (biology + chemistry + materials), KG-orchestrated. 500+ scientific tool registry with Planner / Executor / Summarizer LLMs and a SciToolKG (scientific-tool knowledge graph). Clean directory split: `ToolsAgent/`, `KG/`, `SciToolEval/`, `scripts/generate_kg_index.py`. **Gap**: KG-driven planning is unusual; would require new scheduler primitives to optimize over the tool graph.
+
+## StarWhisper Telescope (NGSS)
+[github.com/Yu-Yang-Li/StarWhisper](https://github.com/Yu-Yang-Li/StarWhisper) (NGSS subfolder) — [arXiv 2412.06412](https://arxiv.org/abs/2412.06412), [*Nature Communications Engineering* 2025](https://www.nature.com/articles/s44172-025-00520-4). 317 stars, Apache-2.0. n8n-based agent graph driving real time-domain astronomy: nightly observation planning, NINA telescope control, difference-imaging pipeline (HOTPANTS / Scamp / SWarp / astrometry.net), TNS transient reporting. 10 telescopes today, blueprint for 60-telescope GOTTA array. **Closest agentic Montage-analog** — strong before/after story against the PI's prior Montage experience. **Gap**: n8n is an unusual orchestration substrate (visual workflow JSON); image-processing chain is external (X-OPSTEP).
+
+---
+
+# Tier C — Partial fits / niche
+
+Worth knowing about, lower priority than Tier B:
+
+- **Biomni / A1** ([github.com/snap-stanford/Biomni](https://github.com/snap-stanford/Biomni), 3.1k stars) — General-purpose biomedical agent over 24 sub-domains via LangGraph + tool registry. Strong domain coverage but single REPL: stages are buried in `run_python_repl`. Hard to map to per-stage SLURM.
+- **STELLA** ([github.com/zaixizhang/STELLA](https://github.com/zaixizhang/STELLA)) — Self-evolving multi-agent for biomedical research (Manager/Dev/Critic/Tool-Creation); benchmarked on Humanity's Last Exam. Single `stella_core.py` entrypoint.
+- **MDCrow** ([github.com/ur-whitelab/MDCrow](https://github.com/ur-whitelab/MDCrow), 238 stars) — LangChain ReAct agent over OpenMM with ~40 tools. Closer to ChemCrow in shape than to a staged workflow.
+- **Robin** ([github.com/Future-House/robin](https://github.com/Future-House/robin)) — FutureHouse multi-agent drug-discovery loop with explicit `Step` objects and `parallel: int` knobs. Clean stage abstraction, but the **compute-heavy data-analysis step calls FutureHouse's hosted Edison SaaS** (paid credits). Disqualifies for an HPC-only PoC unless we replace the executor.
+- **PolyJarvis** ([github.com/arz-2/PolyJarvis](https://github.com/arz-2/PolyJarvis)) — Polymer MD via RadonPy + LAMMPS, MCP-server architecture (local + remote GPU). Cleanest distributed split in the survey, but only 4 stars and small community.
+- **ClimAgent** ([arXiv 2604.16922](https://arxiv.org/abs/2604.16922), HKUST) — Closest PyFLEXTRKR-analog: typhoon trajectories, atmospheric forcing, weather forecasting. 150 specialized tools + 30 databases. **Gap**: GitHub URL stated in paper but clone failed anonymously — verify code access before committing.
+- **Agents of Discovery** ([github.com/uhh-pd-ml/AgentsOfDiscovery](https://github.com/uhh-pd-ml/AgentsOfDiscovery), Sep 2025) — Multi-role LLM-agent (researcher + coder + logic-reviewer) for LHC anomaly detection. Singularity-friendly. Redundant with LLM4HEP for HEP coverage; pick one.
+- **MDAgent2** ([github.com/FredericVAN/PKU_MDAgent2](https://github.com/FredericVAN/PKU_MDAgent2), [arXiv 2601.02075](https://arxiv.org/abs/2601.02075)) — Multi-agent LAMMPS materials MD (LangGraph + AutoGen backends). 26k-line monolithic state-graph file blocks per-stage orchestration.
+- **MooseAgent** ([github.com/taozhan18/MooseAgent](https://github.com/taozhan18/MooseAgent)) — Reactor / multiphysics input-card generator for MOOSE. Small repo (~14 stars), unique multiphysics angle.
+- **IAN** ([github.com/NIH-NEI/IAN](https://github.com/NIH-NEI/IAN)) — Multi-omics enrichment analysis (WikiPathways, KEGG, Reactome). R package with multi-agent prompts; Docker shipped. Limited scaling knobs.
+
+---
+
+# Drop list
+
+Code unavailable, repo is a stub, or doesn't meet the criteria after deeper inspection:
+
+- **Coscientist** ([github.com/gomesgroup/coscientist](https://github.com/gomesgroup/coscientist)) — Public repo is supporting-info data + a 110-line reference loop. The agent that ran the *Nature* 2023 cloud-lab experiments was not released. Famous paper, unusable code.
+- **CRISPR-GPT** ([github.com/cong-lab/crispr-gpt-pub](https://github.com/cong-lab/crispr-gpt-pub)) — Public repo is a Gradio chat front-end only; README explicitly states full code is withheld pending US AI regulations. "Light version" only.
+- **HoneyComb** ([arXiv 2409.00135](https://arxiv.org/abs/2409.00135), EMNLP Findings 2024) — Paper claims "open-source system" but no public GitHub repo locatable.
+- **Mephisto** ([arXiv 2510.08354](https://arxiv.org/abs/2510.08354)) — JWST galaxy SED-fitting multi-agent. Paper-stage, no public code yet. Revisit in 6 months.
+- **MetaOpenFOAM** ([github.com/Terry-cyx/MetaOpenFOAM](https://github.com/Terry-cyx/MetaOpenFOAM)) — Earlier MetaGPT-based CFD agent, deprecated and superseded by Foam-Agent. Mention only for completeness.
+- **MatAgent** ([github.com/adibgpt/MatAgent](https://github.com/adibgpt/MatAgent)) — Six independent toy notebooks rather than a unified workflow; not a runnable scientific pipeline.
+- **TxAgent** ([github.com/mims-harvard/TxAgent](https://github.com/mims-harvard/TxAgent)) — Drug-interaction Q/A agent. Single `agent.run_multistep_agent(question)` call; no pipeline stages.
+- **Aviary / ScienceAgentBench / OctoTools** — Benchmarks or generic agent frameworks, not scientific workflows. Useful context, not candidates.
+
+---
+
+# Domain coverage map
+
+How the new candidates align with the PI's prior workflow domains:
+
+| PI prior workflow | Direct agentic analog (new candidates) | Notes |
+|---|---|---|
+| 1000 Genomes (bioinformatics) | **BioMaster**, Agentomics-ML, Biomni | BioMaster is closest in shape (LLM-emitted bash pipeline). |
+| Montage (astronomy mosaicking) | **StarWhisper/NGSS**, SimAgents, CMBAgent/Denario | StarWhisper is the cleanest "before/after" parallel — same time-domain optical astronomy domain. |
+| PyFLEXTRKR (weather feature tracking) | **ClimSight**, ClimAgent (code-access TBC), Earth-Agent | ClimSight is the strongest with public code; ClimAgent is the typhoon-tracking closest match if code is accessible. |
+| DeepDriveMD (molecular dynamics) | **DynaMate-Schwaller** (protein-ligand), DynaMate-Mendible (LAMMPS), AtomAgents, MDCrow | DynaMate-Schwaller closest in scientific intent. |
+| SRA Search (bioinformatics) | Covered by existing GenoMAS + BioMaster | — |
+
+Two **PNNL-internal** repos surfaced (`pnnl/chemreasoner` + `pnnl/AutoLabs`) — both are direct contributions from PNNL groups, which makes Deception deployment political/practical paths shortest.
+
+---
+
+# Barren sub-domains (searched, found nothing meeting all 5 criteria)
+
+These domains do not currently host any agentic scientific workflow meeting the PI's criteria as of May 2026:
+
+- **Plasma physics / fusion** (DIII-D, ITER, JET, MAST-U) — RL/ML for tokamak control exists, but no LLM-agent workflows.
+- **Numerical relativity** — ML surrogates for waveforms exist; no LLM-agent orchestration paper.
+- **LIGO/Virgo online GW pipelines** — Single-model classifiers exist; no full agentic workflow. The Denario GW231123 example is the only agentic GW analysis found.
+- **SKA radio astronomy** — nothing agentic.
+- **Hydrology** (ParFlow / MODFLOW) — only the simulators, no agent layer.
+- **Seismic / subsurface CO₂** — ML-for-reservoir-sim exists; no LLM-agent.
+- **E3SM / CESM agent wrappers** — no DOE-affiliated announcement located. (PNNL hosts E3SM development; this could be a PoC contribution direction.)
+
+User should not waste effort searching these again until late 2026.
+
+---
+
+# Recommended next steps
+
+1. **Validate the Tier A repos hands-on**: clone, build, run the canonical end-to-end example on a Deception login node. Priorities in order: **ChemReasoner** (PNNL, fastest political path) → **Foam-Agent** (test the native SLURM submission against Deception's queue) → **BioMaster** (intercept `subprocess.run(["bash", X])` and rewrite to `sbatch`) → **SimAgents** (test `submit_slurm_job`).
+2. **Decide on the diversity story**: the four Tier A candidates span chemistry / biology / engineering / astronomy and four distinct DAG shapes (tree search / linear with debug-loop / iterative refinement / SLURM-driven post-processing). If the PI wants tighter parity with prior workflows, swap SimAgents for StarWhisper (Montage analog) or ClimSight (PyFLEXTRKR analog).
+3. **Resolve the DynaMate ambiguity**: two unrelated projects share the name. Clarify with the PI which scientific intent (protein-ligand MD or LAMMPS materials MD) is preferred before listing one as a candidate.
+4. **Re-evaluate the candidate ranking in `candidate_workflows_claude_order.v2.md`**: the new Tier A candidates likely outrank GenoMAS, DP-GEN, AI Scientist v2, and possibly SciLink on the strict orchestrability+scalability axes. Worth a follow-up reshuffle once the PI weighs in.
+5. **Pursue the empty domains as PoC contributions**: an E3SM + LLM-agent wrapper (or any of the listed barren sub-domains) would be a genuine research contribution since no existing workflow occupies that niche.

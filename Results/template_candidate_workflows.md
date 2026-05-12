@@ -17,6 +17,8 @@
 
 ## DAG pattern. Describe the workflow's DAG: is it static or dynamic (do stages spawn or change based on intermediate results)? What overall pattern does it represent (linear pipeline, fan-out/fan-in, iterative refinement, hierarchical, etc.)?
 
+## Orchestration readiness. Are workflow stages modularized into separate scripts/programs, workflow-engine files, or documented commands? Are Slurm/cloud/Kubernetes scripts already present, or could we write them without extracting stages from one large main function?
+
 ## Candidate-set role. What distinct dynamic DAG pattern or optimization opportunity does this workflow contribute compared with the other selected workflows?
 
 ## HPC/cloud feasibility. What are the runtime/infra requirements (GPU, container, external APIs, internet access, data dependencies)? Could this be deployed on HPC (e.g., Deception), cloud, or both?

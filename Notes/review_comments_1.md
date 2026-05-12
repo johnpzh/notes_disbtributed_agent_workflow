@@ -1,0 +1,14 @@
+# Boss Review Comments
+
+In our existing works, we have used some example workflows, such as 1000 Genomes, SRA Search, Montage, PyFLEXTRKR, DeepDriveMD. We have studied the orchestration for these workflows. For most of those workflows, their tasks or stages have particular code or scripts, and the tasks form the producer-consumer relationship. For orchestration, we can write Slurm script to run those tasks in the order that satisfies their producer-consumer relationship. We can also use DAG to represent the workflows' tasks and files. However, one issue of those workflows is that they are all static, that their DAGs are fixed and all tasks will be executed in a particular order, such that no tasks will be skipped, and there is no branches.
+
+Now, our goal is to find a good agentic workflow as an example for our next project. This project is about dynamic workflow, agents, and hybrid HPC+Cloud resources. Our previous target workflows are not suitable anymore. However, we would like the new example workflow also provide orchestration interface, so that we can write Slurm or cloud script to run the workflow in the hybrid environment. One good indication is that different tasks or stages of the workflow is modularized into individual scripts or programs, so that we don't need to dive into the single main function or file and extract out those tasks or stages into different script files. After the scripts or programs for those tasks are ready, we can easily write orchestration scripts to run the whole workflow. Ideally, the workflow already have the orchestration scripts. If not, the repository at least provides some instructions about how to run the tasks in order to finish the whole workflow. In addition, we emphasize that the workflow should contains agents, and we would like to run the workflow in the HPC+Cloud platform. If the workflow don't have HPC+Cloud setting, but only have either HPC or Cloud scripts, it is okay for now, as we can write our own HPC+Cloud orchestration script accordingly.
+
+Another good indication is that there are knobs or interface to tune the workflow's scaling. It should be easy to change or configure the parallelism, the number of nodes, the number of tasks, and the input size. If so, the workflow is naturally suitable to be executed on HPC or Cloud, or even hybrid infrastructure.
+
+One problem of FlowAgent (and HyperFlow) is that they are workflow management systems. They are not scientific workflows. Ideally, the candidate itself should be a scientific workflow that 
+1. contains agents,
+2. easy to be orchestrated,
+3. easy to scale by using parallelism, nodes, and input sizes. 
+
+Our colleague is already working on the SRAgent/scBaseCount, so we can skip it and find another example.
