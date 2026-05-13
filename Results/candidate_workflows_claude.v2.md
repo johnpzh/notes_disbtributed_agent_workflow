@@ -31,7 +31,7 @@ These four pass all five criteria with explicit code-path evidence for orchestra
 LLM-driven heuristic tree/beam search over a hypothesis space of heterogeneous catalysts (adsorbates × slab compositions), scored by a hybrid reward function combining an OCP GemNet GNN relaxation, optional DFT trajectories, and an LLM-judge. Validated for catalyst discovery (adsorption energies, reaction barriers).
 
 ### Selection fit
-**Strong candidate across all five PI criteria.** Pipeline is genuinely scientific (catalyst discovery), driven by LLM agent search (`search/policy/{coherent_policy,reasoner_policy}.py`), and shipped with clean stage separation, explicit scaling knobs, mixed bottleneck profile (LLM API + batched GNN inference + DFT trajectories + Redis-backed caching), and a PNNL provenance.
+**Strong candidate** — scientific (catalyst discovery), driven by LLM agent search (`search/policy/{coherent_policy,reasoner_policy}.py`), with explicit scaling knobs, mixed bottleneck profile (LLM API + batched GNN inference + DFT trajectories + Redis-backed caching), and a PNNL provenance. Orchestration readiness is **partial** (see §below): GNN inference decoupled as an HTTP service, query axis embarrassingly parallel, but the search loop itself is monolithic — closer to DP-GEN than to SciLink.
 
 ### Agents
 LLM-driven policy + reward functions. `search/policy/` proposes catalyst candidates (coherent / reasoner variants); `search/reward/{simulation_reward,llm_reward,atomistic_reward}` scores them. Not multi-agent in the AutoGen sense but a structured LLM-in-the-loop search.
@@ -50,12 +50,20 @@ DFT trajectories on demand for selected candidates; GNN relaxation is GPU-heavy.
 Beam search tree — width `--num-keep` × generation `--num-generate` × depth `--depth`. Dynamic: search expands only along promising branches.
 
 ### Orchestration readiness
-Excellent. Pipeline split across distinct scripts:
-- `src/scripts/gnn_service.py` — Flask GNN server (decouple inference from search).
-- `src/scripts/run_icml_queries.py` — search driver.
-- `src/scripts/put_adsorption_into_db.py` — DB stage.
-- `src/launch_scripts/run_icml.sh` — top-level orchestrator.
-- ~94 Python files with `search/policy`, `search/reward`, `search/methods`, `search/state` modularly split.
+**Mixed — corrected May 2026 after re-reading source.** Two-tier service decoupling plus an embarrassingly-parallel query axis, but the search itself is monolithic. Closer to DP-GEN's pattern (heavy compute dispatched out, AL loop in-process) than to SciLink's clean stage CLIs.
+
+What's genuinely decoupled:
+- `src/scripts/gnn_service.py` — **real Flask HTTP daemon** (listens on `--gnn-port`, exposes `/GemNet` POST endpoint, holds `StructureReward` model in memory). Schedule on Deception GPU node; search drivers call it from CPU nodes.
+- `src/scripts/put_adsorption_into_db.py` — one-time DB seed (588 bytes; trivial prep stage).
+- `--start-query` / `--end-query` slicing → embarrassingly parallel SLURM array across the dataset, zero code change.
+- Redis cache + `test_parallel_llm.py` confirm concurrent search drivers can share LLM-call results.
+
+What's NOT decoupled:
+- `src/scripts/run_icml_queries.py` is a single Python process holding the whole beam tree in memory; the active loop (`while len(search) < args.depth: search.step_return()`, lines 256-282) calls LLM-propose → GNN-relax → score → expand as in-process function calls, not as separate jobs. Cannot checkpoint mid-iteration or schedule sub-stages independently without refactoring.
+- `src/launch_scripts/run_icml.sh` is just `python put_adsorption_into_db.py && python run_icml_queries.py ...` — **not** a stage orchestrator; no `submit.sh`, no `submit_all.sh`. Starting the GNN service separately is implicit / manual.
+- Failure recovery is one `try/except` around the whole query loop (line 280); no stage-level retry.
+
+Modularity inside `search/{policy,reward,methods,state}/` is real at the Python-import level (~94 files) but those are library modules called from the single `run_icml_queries.py` process, not independent executables.
 
 ### Scaling knobs
 All in `src/launch_scripts/run_icml.sh`: `--depth 5 --num-keep 6 --num-generate 8 --num-slab-samples 16 --num-adslab-samples 16 --gnn-batch-size 40 --gnn-device cuda --start-query/--end-query`. Beam-width × samples × queries × GNN-batch is fully tunable. `test_parallel_llm.py` + Redis cache support concurrent invocation.
@@ -104,24 +112,38 @@ Delegated to the user-supplied bioinformatics tools (STAR/BWA/MACS2/Salmon), whi
 Linear-with-debug-loop: Plan → sequence of Steps → Check → Debug retry on failure. Per-pipeline DAG is determined by the LLM-emitted `PLAN.json`; iteration depth depends on tool error patterns.
 
 ### Orchestration readiness
-**Best-in-class for the PI's criterion.** Each pipeline step is a standalone `.sh` file with declared inputs/outputs in `PLAN.json`. 35 reusable shell scripts in `scripts/`. Two end-to-end examples shipped (`examples/single-cell/`, `examples/WGS WES/`). The system literally emits the artifact the PI wants (modular per-step scripts) at runtime.
+**Strong — verified by repo audit May 2026.** Per-step `.sh` files are real artifacts on disk: `agents/Biomaster.py:393-413 shell_writing` emits `{id}_Step_{i}.sh` per step. Confirmed `output/001_Step_1.sh` through `Step_5.sh` exist; `output/001_PLAN.json` declares `step_number`, `description`, `input_filename[]`, `output_filename[]`, `tools` per step. 35 reusable shell scripts in `scripts/`; two end-to-end examples (`examples/single-cell/`, `examples/WGS WES/`).
+
+**Important nuance — iterative debug coupling.** `agents/Biomaster.py:527 execute_TASK` is co-evolving generate-and-run, not "plan once, schedule N independent jobs":
+- For step `i`: TASK agent emits `Step_i.sh` → `subprocess.run(["bash", ...])` at line 631 → DEBUG agent reads stderr → may overwrite `Step_i.sh` with a corrected version → repeat up to `repeat` times.
+- Step `i+1`'s TASK agent reads `get_all_files_in_output_folder()` (line 562) — the **actual files** produced by step i, not just step i's declared `output_filename`. So step i+1's emitted shell adapts to what step i actually produced at runtime.
+- Implication: you can't pre-emit all N `.sh` files and submit them with `--dependency=afterok:JOBN` chaining. `executor: false` mode (line 617-619) is preview-only — it emits Step 1's shell but Step 2 won't have Step 1's actual outputs to reference.
+- Clean integration path: modify `Biomaster.py:631` to `subprocess.run(["sbatch", "--wait", shell_script_path], capture_output=True)` and read the SLURM job log for actual stderr (sbatch's own stderr is just submission output). Estimated ~15-30 LOC patch — substantially less than Foam-Agent's ~150-LOC CLI-wrapper effort.
+
+**Caveat — each emitted `.sh` runs `conda install -y` at runtime.** Verified in `output/001_Step_1.sh` (runs `conda install -y bwa`) and `output/001_Step_3.sh` (`conda install -y samtools`). For Deception this blocks naive deployment:
+- Compute nodes typically have no internet egress → `conda install` will hang/fail.
+- Repeated installs add minutes per step in conda dependency resolution.
+- Non-deterministic versions across runs.
+- Workarounds: pre-build a conda env with all common bio tools and modify TASK-agent prompts to use `conda activate <env>` instead of `conda install`; or use `module load`; or wrap in Singularity. Roughly comparable preflight effort to Foam-Agent's CLI wrapper.
 
 ### Scaling knobs
-- YAML `config.yaml` controls input goal and `datalist`.
-- Tool-level scaling exposed inside each emitted `.sh` (`samtools` threads, `bwa -t`, etc.).
-- Input-size knob = number of samples in `datalist`.
-- No built-in SLURM submitter, but the `subprocess.run(["bash", X])` interception point is the natural place to add one.
+- YAML `config.yaml` controls input goal and `data.files[]` datalist.
+- Multi-sample = run `python run.py config.yaml` N times with N config files (input-size knob).
+- **Tool-level threading is NOT auto-generated.** Verified `001_Step_1.sh` runs `bwa mem` with NO `-t N` flag; `001_Step_3.sh` runs `samtools sort` with NO `-@ N` flag. The TASK agent only adds thread flags if the user's `goal` mentions parallelism.
+- No built-in SLURM submitter; integration via the `subprocess.run(["bash", X])` swap described above.
+- Multi-LLM backend: `main` / `tool` / `embedding` model slots in `config.yaml`; ollama support via `use_ollama: true` + `api.ollama.base_url`.
 
 ### HPC/cloud feasibility
-Direct path: replace `subprocess.run(["bash", X])` with `subprocess.run(["sbatch", X])`. Per-step dependencies are declared in `PLAN.json` so SLURM job dependencies (`--dependency=afterok:JOBID`) can be wired automatically.
+Integration path: ~15-30 LOC patch at `Biomaster.py:631` to swap `bash` → `sbatch --wait` + fetch SLURM job stderr from the job log file. PLAN.json's declared inputs/outputs are useful for future dynamic-DAG scheduling work but not directly consumable as `--dependency=afterok` graph (because the runtime co-evolves steps with prior outputs). Conda-install preflight required before either path works on a node without egress.
 
 ### Candidate-set role
-Adds an **LLM-emitted-bash-script bioinformatics pipeline** — closest agentic analog to the PI's prior 1000 Genomes work. Distinct DAG = LLM-composed linear-with-retry, complementary to GenoMAS's in-process retraction.
+Adds an **LLM-emitted-bash-script bioinformatics pipeline** — closest agentic analog to the PI's prior 1000 Genomes work. Distinct DAG = LLM-composed linear-with-retry, complementary to GenoMAS's in-process retraction. The conda-install issue + iterative-debug coupling are concrete PoC research targets (both are exactly the kind of HPC-friction the distributed-workflow-agent project is meant to address).
 
 ### Improvement opportunities
-- Wrap `subprocess.run(["bash", X])` with a SLURM-aware dispatcher.
-- Use the explicit input/output declarations in `PLAN.json` to drive a dynamic-DAG scheduler.
-- Add tool-parallelism across independent steps (current execution is sequential).
+- **Conda-preflight + prompt modification.** Pre-build a bio-tools conda env or container; rewrite TASK prompts to use `conda activate` / `module load` / `singularity exec` instead of `conda install`.
+- **SLURM-aware subprocess swap** at `Biomaster.py:631`. ~15-30 LOC; clean upstream contribution.
+- **Tool-threading auto-injection.** Modify TASK prompts to always include `-t $SLURM_CPUS_PER_TASK` (or equivalent) for tools that support threading. ~10 LOC of prompt changes.
+- **Cross-step parallelism.** PLAN.json declares per-step inputs/outputs; a dependency-aware scheduler could fan out independent steps. Currently sequential.
 
 ---
 
@@ -157,26 +179,51 @@ OpenFOAM solvers (MPI-parallel; simpleFoam, pisoFoam, interFoam, etc.) — class
 Iterative refinement with error-driven retry. Planner → Meshing → InputWriter → Runner → Reviewer; if Reviewer rejects, loop back to InputWriter (up to 25× per case). Dynamic: iteration count depends on case complexity and tool errors.
 
 ### Orchestration readiness
-Excellent. Clean LangGraph nodes in `src/nodes/*.py`, services layer in `src/services/*.py`. CLI entry `foambench_main.py`, plus MCP server (`src/mcp/fastmcp_server.py`) and Docker.
+**Partial — corrected May 2026 after deeper repo audit.** Modularity is real at the Python-import and MCP-protocol levels, but **no per-stage CLIs are shipped**. To carve stages into separate sbatch jobs, you must write a ~150-LOC wrapper (or operate a persistent MCP server + write a client).
+
+What's there:
+
+1. **LangGraph nodes** (in-process only) — 7 named nodes in `src/main.py:33-49`: `planner`, `meshing`, `input_writer`, `local_runner`, `hpc_runner`, `reviewer`, `visualization`. Conditional edges via `router_func.route_after_runner`. They run inside one Python process; no way to invoke them individually as separate processes.
+2. **Services layer** — `src/services/*.py` separates pure compute helpers (`mesh.py`, `run_hpc.py`, `run_local.py`, `input_writer.py`, `plan.py`, `review.py`, `visualization.py`) from the LangGraph nodes. Reusable as Python imports but **no CLI surface**.
+3. **MCP server with 6 callable per-stage tools** — `src/mcp/fastmcp_server.py` exposes `@mcp.tool(name="plan")` (line 82), `@mcp.tool(name="input_writer")` (149), `@mcp.tool(name="run")` (290), `@mcp.tool(name="review")` (368), `@mcp.tool(name="apply_fixes")` (455), `@mcp.tool(name="visualization")` (560). These are independent at the *protocol* level but live inside one server process; calling them from separate sbatch jobs requires either an MCP client (not shipped) or a fresh MCP server per call (wasteful — reloads FAISS / model state each time).
+
+What's NOT there:
+- **No per-stage CLI.** Only one user-facing entry point: `foambench_main.py` (91-line wrapper that shells out to `python src/main.py`). No `python -m foam_agent.plan`, no `--stage` flag, no `argparse` per stage.
+- **No `sbatch --dependency=afterok:JOB1` chain shipped.** You'd write that yourself, which means you'd also write the per-stage CLI wrapper it depends on.
+- **No SLURM/PBS/LSF scheduler module.** The only SLURM integration is `run_hpc.py`'s LLM-generated `submit_job.slurm` for the OpenFOAM solver run — there is no equivalent of SciLink's 504-line `scilink/hpc/scheduler.py`.
+
+Comparison to SciLink: SciLink ships `scilink plan` / `scilink analyze` / `scilink simulate` / `scilink prepare_ff` as ready-to-sbatch CLIs. Foam-Agent doesn't have that today. For the PI's "carve into separate sbatch jobs" criterion, SciLink is the better example; Foam-Agent earns its rank on **native SLURM submission inside the engine** + **LangGraph/MCP modularity** that you can build on, not on shipped per-stage CLIs.
+
+Minimum effort to fill the gap: ~150 LOC for a `foam_agent/cli/stage.py` that exposes each service-layer function as a subcommand (`plan` / `input-writer` / `run` / `review` / `apply-fixes` / `visualization`) with `--case-dir` for state-passing via shared filesystem. Obvious upstream PR — the modularity is there, the CLI bridge isn't.
 
 ### Scaling knobs
 **Built-in HPC support** (unique among scientific-workflow candidates):
-- `src/services/run_hpc.py` — `create_slurm_script` with `nodes` / `ntasks_per_node` / `partition` / `account` knobs.
-- `src/nodes/hpc_runner_node.py` — submits SLURM jobs, polls `squeue`, retrieves results.
-- Up to 25 error-correction iterations (Reviewer knob).
-- FoamBench has 110 tasks → embarrassingly parallel benchmark workload.
+- `src/services/run_hpc.py:11 create_slurm_script` with `cluster_info` dict carrying `account_number` / `partition` / `nodes` / `ntasks_per_node` knobs.
+- `src/services/run_hpc.py:155 submit_slurm_job` → real `subprocess.run(["sbatch", ...])`; `run_hpc.py:169 check_job_status` → real `squeue` polling.
+- `src/config.py:9 max_loop: int = 25` controls both the error-recovery cap in `hpc_runner_node.py:45` and the reviewer cap in `router_func.py:155-159`.
+- FoamBench has 110 tasks → embarrassingly parallel benchmark workload (referenced in paper [arXiv 2509.20374](https://arxiv.org/abs/2509.20374); cases live in FoamBench dataset, not in this repo).
 - OpenFOAM itself is MPI-parallel inside each case.
+- Multi-LLM backend: `src/config.py:32 model_provider` supports `openai` / `openai-codex` / `ollama` / `bedrock` / `anthropic`.
+
+### Caveat — LLM-generated SLURM scripts (non-determinism)
+
+The SLURM submission script is **not** a deterministic template — it's generated by the LLM each run (`run_hpc.py:11-68 create_slurm_script`, with `system_prompt` "You are an expert in HPC cluster job submission and SLURM scripting…"). On retry, `create_slurm_script_with_error_context` (line 73) feeds the prior script + error message back to the LLM for self-repair. Cluster-info extraction is also LLM-driven (`run_hpc.py:200 extract_cluster_info_from_requirement`), with fallback defaults at lines 277-280 (`default_account` / `normal` / 1 node / 1 task).
+
+- **Pro:** LLM can adapt to PNNL-specific quirks (Slingshot interconnect, module-load conventions, OpenFOAM build paths) without code changes.
+- **Con:** non-deterministic. Two runs with identical `cluster_info` may emit different `submit_job.slurm` files. For reproducible deploys, cache the first successful script and reuse it (a one-line config knob would address this).
+- **Workaround for Deception:** put cluster details verbatim in `user_requirement.txt` (e.g., "Use SLURM partition `shared` with account `my_account`, 4 nodes, 32 tasks/node"), so the extractor has unambiguous input.
 
 ### HPC/cloud feasibility
-Already targets SLURM-style HPC explicitly (`run_hpc.py`). Cloud LLM calls + Deception SLURM CFD jobs is the canonical hybrid pattern. The MCP server hooks make multi-cluster deployment plausible.
+Already targets SLURM-style HPC explicitly (`run_hpc.py`). Cloud LLM calls + Deception SLURM CFD jobs is the canonical hybrid pattern. The MCP server hooks make multi-cluster deployment plausible — different clients could target different clusters by configuring `cluster_info` per-invocation.
 
 ### Candidate-set role
-Adds a **CFD agentic workflow with native SLURM submission** — distinct domain (no prior coverage), distinct DAG (review-retry loop on MPI compute), and the strongest out-of-the-box hybrid HPC/cloud story of any candidate.
+Adds a **CFD agentic workflow with native SLURM submission** — distinct domain (no prior coverage), distinct DAG (review-retry loop on MPI compute), and the strongest out-of-the-box hybrid HPC/cloud story of any candidate. The 6-tool MCP interface also makes Foam-Agent the cleanest example of an **agentic scientific workflow exposed as external per-stage tools**, which is exactly the substrate pattern the PI's review pushes toward.
 
 ### Improvement opportunities
+- **Deterministic SLURM fallback.** A small PR adding `slurm_template_path: Optional[str]` to `cluster_info` (skip the LLM if a template is provided) would address the reproducibility concern.
 - The 25-iter reviewer loop is a natural locality target (cache solver outputs across iterations).
 - Cross-case parallelism (FoamBench 110 tasks) maps cleanly to SLURM array jobs.
-- The HPC-Runner node could itself become tunable across multiple clusters.
+- The HPC-Runner node could itself become tunable across multiple clusters (different `cluster_info` per case → multi-cluster bursting).
 
 ---
 
