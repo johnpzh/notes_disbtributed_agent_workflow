@@ -19,7 +19,10 @@
 | 11  | [LLM4HEP](https://huggingface.co/HWresearch/LLM4HEP)                   | High Energy Physics (HEP)                                         | 1. Need Lawrence Berkeley National <br>Laboratory's CBORG API to access <br>various LLM models (or need change<br>the code to bypass this) | 1. The workflow is tested on NERSC.<br>2. Support Slurm and Snakemake.<br>3. Seems promising for orchestration <br>and scaling.                               |
 | 12  | [DynaMate (protein)](https://github.com/schwallergroup/DynaMate)       | Molecular dynamics <br>simulations                                | 1. Single entry Python file.                                                                                                               | 1. Automate GROMACS workflow that<br>seems natural to scale.                                                                                                  |
 | 13  | [Agentomics](https://github.com/BioGeMT/agentomics-ml)                 | Biomedical                                                        | 1. Best for Docker available<br>2. Single entry Bash file.                                                                                 | 1. Output a trained model and scripts                                                                                                                         |
-
+Possible top three but not sure:
+1. (4) FlowAgent
+2. (6) Foam-Agent
+3. (11) LLM4HEP
 
 -------
 
@@ -34,13 +37,23 @@ python main.py --version exp1 --model gpt-5-mini-2025-08-07 --api 1
 -------
 # [HyperFlow-1000Genome](https://github.com/hyperflow-wms/hyperflow)
 HyperFlow is a Workflow Management System (WMS). It takes a `workflow.json` file as input to execute the workflow.
+
 The Workflow Composer (https://github.com/hyperflow-wms/1000genome-workflow/tree/main/workflow-composer) is a **helper** program to generate the **`workflow.json` file** of 1000 Genomes workflow. It can transforms **natural language research question** or data files into the `workflow.json` file. For example, the a researcher can ask "**Do European and African populations show different mutation patterns in the HLA region?**" Then the Workflow Composer will do **Interpret** (based on an LLM), **Plan**, **Extract**, and **Generate**, eventually generate the `workflow.json` file. Then the file can be submit to **HyperFlow** for execution on **computer infrastructure** (Kubernetes, HPC cluster, or local Docker for testing).
+
+```bash
+# From natural language
+g1kwf compose "Compare EUR vs AFR populations in the HLA region"
+
+# From data files
+g1kwf generate --data-csv data.csv --populations-dir data/populations -o workflow.json
+```
 ## Caveats
 So the Workflow Composer is not a workflow for execution. In contrast, it uses LLM to generate the executable 1000 Genomes workflow (a fixed workflow, not agentic). 
 
 -------
 # [FlowAgent](https://github.com/EnteloBio/flowagent)
-FlowAgent is a Workflow Management System (WMS) rather than a particular workflow. It uses LLMs to plan workflows from natural languages. The generated workflow can be executed on local shell, on HPC by Slurm or cgat-core, or using Nextflow or Snakemake.
+FlowAgent is a **Workflow Management System (WMS)** rather than a particular workflow. It uses LLMs to plan workflows from natural languages. The generated workflow can be executed on local shell, on HPC by Slurm or cgat-core, or using Nextflow or Snakemake.
+
 For example,
 ```bash
 # Shell workflow (default): plan and run via existing workflow stack
@@ -56,17 +69,17 @@ flowagent prompt "variant calling outline" --pipeline-format snakemake --no-exec
 
 `prompt` options https://github.com/EnteloBio/flowagent#prompt-options
 
-| Option                                                          | Description                                                                                         |
-| --------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| `--checkpoint-dir DIR`                                          | Store / load checkpoints for resume.                                                                |
-| `--resume`                                                      | Resume from checkpoint in `DIR`.                                                                    |
-| `--force-resume`                                                | Run all steps even if some appear complete.                                                         |
-| `--analysis-dir DIR`                                            | Analyze existing results instead of running a new workflow.                                         |
-| **`--pipeline-format {shell,nextflow,snakemake}`**              | Generate shell steps (default path), or emit Nextflow/Snakemake under `flowagent_pipeline_output/`. |
-| **`--profile NAME`**                                            | Nextflow profile (e.g. `local`, `docker`, `singularity`, `slurm`).                                  |
-| `--no-execute`                                                  | With Nextflow/Snakemake: write files only, do not run the engine.                                   |
-| **`--executor {local,cgat,hpc,kubernetes,nextflow,snakemake}`** | Override `EXECUTOR_TYPE` for this process (shell path uses internal executor wiring).               |
-| `--hpc-system {slurm,sge,torque}`                               | Intended for HPC configuration (see settings).                                                      |
+| Option                                                               | Description                                                                                             |
+| -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `--checkpoint-dir DIR`                                               | Store / load checkpoints for resume.                                                                    |
+| `--resume`                                                           | Resume from checkpoint in `DIR`.                                                                        |
+| `--force-resume`                                                     | Run all steps even if some appear complete.                                                             |
+| `--analysis-dir DIR`                                                 | Analyze existing results instead of running a new workflow.                                             |
+| **`--pipeline-format`<br>`{shell,nextflow,snakemake}`**              | Generate shell steps (default path), or <br>emit Nextflow/Snakemake under `flowagent_pipeline_output/`. |
+| **`--profile NAME`**                                                 | Nextflow profile (e.g. `local`, `docker`, `singularity`, `slurm`).                                      |
+| `--no-execute`                                                       | With Nextflow/Snakemake: write files only, do not run the engine.                                       |
+| **`--executor`<br>`{local,cgat,hpc,kubernetes,nextflow,snakemake}`** | Override `EXECUTOR_TYPE` for this process <br>(shell path uses internal executor wiring).               |
+| `--hpc-system {slurm,sge,torque}`                                    | Intended for HPC configuration (see settings).                                                          |
 
 ## Caveats
 One problem of FlowAgent (and HyperFlow) is that they are workflow management systems. They are not scientific workflows by themselves. Ideally, the candidate itself should be a scientific workflow that 
@@ -77,7 +90,8 @@ One problem of FlowAgent (and HyperFlow) is that they are workflow management sy
 -------
 # [SciLink](https://github.com/ziatdinovmax/SciLink)
 SciLink use three agents to automate experimental design, data analysis, and iterative optimization workflows.
-SciLink provides an example about VASP https://github.com/ziatdinovmax/SciLink/tree/main/examples/vasp. VASP is a materials-physics software package for electronic-structure calculations, most often density functional theory (DFT). 
+
+SciLink provides an example about **VASP** https://github.com/ziatdinovmax/SciLink/tree/main/examples/vasp. VASP is a materials-physics software package for electronic-structure calculations, most often density functional theory (DFT). 
 
 The overall procedure of the example is
 1. Run `benchmark_suite.py` to generate Bash Slurm script.
@@ -91,7 +105,7 @@ I have executed the 1st step, but the 2nd step requires the VASP library. Accord
 
 -------
 # [ChemReasoner](https://github.com/pnnl/chemreasoner)
-ChemReasoner is used to discover catalysts via LLMs and computational chemistry. 
+ChemReasoner is used to discover catalysts via LLMs and **computational chemistry**. 
 ![[ChemReasoner_Overview.png]]
 It provides an example to reproduce its ICML paper results (https://github.com/pnnl/chemreasoner/blob/master/src/scripts/run_icml_queries.py). To run the python script, there is its run script (https://github.com/pnnl/chemreasoner/blob/master/src/launch_scripts/run_icml.sh):
 ```bash
@@ -130,9 +144,11 @@ It seems not easy to orchestrate the workflow. The entry point is a single pytho
 
 -------
 # [Foam-Agent](https://github.com/csml-rpi/Foam-Agent)
-Foam-Agent is a automation workflow for the entire OpenFOAM-based CFD simulation workflow.
-CFD (Computational Fluid Dynamics) is the numerical solution of the Navier-Stokes equations (mass, momentum, and energy conservation for a continuum fluid) over a discretized geometry.
-OpenFOAM (Open Field Operation and Manipulation) is a widely used open-source CFD package, which is canonical HPC.
+Foam-Agent is a automation workflow for the entire **OpenFOAM-based CFD simulation workflow**.
+
+**CFD (Computational Fluid Dynamics)** is the numerical solution of the Navier-Stokes equations (mass, momentum, and energy conservation for a continuum fluid) over a discretized geometry.
+
+**OpenFOAM (Open Field Operation and Manipulation)** is a widely used open-source CFD package, which is canonical HPC.
 CFD is a textbook agentic-workflow target. Traditional workflow needs a domain expert iterates the computation, tweak the entry, and resubmit it. The iteration loop is the review-retry pattern that Foam-Agent automates.
 
 Foam-Agent starts its automation workflow from natural language description, such as
@@ -167,7 +183,7 @@ It uses a single entry. Not sure how easy to change its orchestration of differe
 
 -------
 # [BioMaster](https://github.com/ai4nucleome/BioMaster)
-BioMaster is a automation workflow for the bioinformatics workflows. It uses agents Plan, Task, Debug, and Check to automates data preprocessing, alignment, variant calling, and downstream analysis.
+BioMaster is a automation workflow for the **bioinformatics workflows**. It uses agents Plan, Task, Debug, and Check to automates data preprocessing, alignment, variant calling, and downstream analysis.
 
 Inside the `config.yaml` file, we can set `data.files` or `data.goal` (natural-language description of the desired analysis) as the input, then run the workflow by
 
@@ -180,7 +196,7 @@ BioMaster seems not to use Slurm scripts in its workflow. It also only has a sin
 
 -------
 # [AI Scientist v2](https://github.com/sakanaai/ai-scientist-v2)
-AI Scientist-v2 is an end-to-end agentic system that generates hypotheses, runs experiments, analyzes data, and writes scientific manuscript. It takes a topic, a research area, or a theme as input, then it runs autonomously. It contains an example about the best-first tree search (BFTS).
+AI Scientist-v2 is an end-to-end agentic system that generates hypotheses, runs experiments, analyzes data, and **writes scientific manuscript**. It takes a topic, a research area, or a theme as input, then it runs autonomously. It contains an example about the best-first tree search (BFTS).
 ```bash
 python launch_scientist_bfts.py \
  --load_ideas "ai_scientist/ideas/my_research_topic.json" \
@@ -193,9 +209,14 @@ python launch_scientist_bfts.py \
  --num_cite_rounds 20
 ```
 
+## Caveats
+It only has a single entry.
+
 -------
 # [SimAgents](https://github.com/xwzhang98/SimAgents)
 SimAgents is for automating cosmological simulation workflows. It combines multiple agents to extract simulation parameters **from scientific papers**, generate visualizations, and create 3D density field plots from massive parallel cosmological simulation data. 
+
+## Caveats
 However, the code repository seems not to have the part of cosmological simulation (MP-Gadget simulation). SimAgents just extract the parameters and generate visualizations from the simulation results, but does not control the actual simulation.
 ```bash
 # Test parameter extraction
@@ -216,6 +237,12 @@ AutoLabs is a Streamlit-based chat UI that converts a chemist's natural-language
 The pipeline of AutoLabs is
 1. Chemist describes experiment. Agents iterate the plan via Streamlit chat.
 2. Chemist clicks "Create LSR" button. LSR file is downloaded and (manually) handed off to robotic hardware.
+
+## Caveats
+Basically, AutoLabs is a web app for now, not a real scientific workflow
+```bash
+streamlit run app.py
+```
 
 --------
 # [LLM4HEP](https://huggingface.co/HWresearch/LLM4HEP)
@@ -273,6 +300,9 @@ bash test_models_parallel_gnu.sh large_test 10 5    # 10 models, 5 tasks each
 ./run_smk_sequential.sh --step1 --validate --auto-dir  # Creates timestamped dir
 ```
 
+## Caveats
+It needs Lawrence Berkeley National  Laboratory's CBORG API to access various LLM models, but it should not be very hard to change the Python code and use other APIs.
+
 ------
 # [DynaMate (protein)](https://github.com/schwallergroup/DynaMate)
 DynaMate uses LiteLLM for the GROMACS/AMBER workflow for molecular dynamic (MD) simulation. It checks the pipeline when something goes wrong, allowing the agent to correct course and debug. It also has an interactive agent chat, which might not be interesting for us in terms of workflow orchestration.
@@ -281,6 +311,9 @@ It has a single entry Python file
 ```bash
 python main.py --model openrouter/openai/gpt-5-mini
 ```
+
+## Caveats
+It uses a single entry file.
 
 ------
 # [Agentomics](https://github.com/BioGeMT/agentomics-ml)
@@ -303,3 +336,6 @@ cp .env.example .env
 
 ./run.sh
 ```
+
+## Caveats
+It uses a single entry Bash file, and the Bash file contains many `docker` commands (which is not supported on Deception).
